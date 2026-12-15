@@ -202,7 +202,7 @@ public class SiteMapManager {
     }
 
     @WorkerThread
-    public void setInitialized(boolean initialized) {
+    public synchronized void setInitialized(boolean initialized) {
         mInitialized = initialized;
     }
 }

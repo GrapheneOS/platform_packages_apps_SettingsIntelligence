@@ -101,6 +101,15 @@ public class DatabaseIndexingManager {
      * calls will only gather non-indexable keys.
      */
     public void performIndexing() {
+        performIndexing(null /* onIncrementalReady */);
+    }
+
+    /**
+     * @return true if the callback should be notified after indexing completes (always for full
+     * indexing, or for incremental indexing when at least one row's enabled state changed).
+     */
+    @VisibleForTesting
+    boolean performIndexing(Runnable onIncrementalReady) {
         final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
         final List<ResolveInfo> providers =
                 mContext.getPackageManager().queryIntentContentProviders(intent, 0);
@@ -108,18 +117,26 @@ public class DatabaseIndexingManager {
         final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
 
         if (isFullIndex) {
+            mIsIndexingComplete.set(false);
             rebuildDatabase();
+        } else {
+            // Existing index is valid; unblock queries while non-indexable keys refresh.
+            mIsIndexingComplete.set(true);
+            if (onIncrementalReady != null) {
+                onIncrementalReady.run();
+            }
         }
 
         PreIndexData indexData = getIndexDataFromProviders(providers, isFullIndex);
 
         final long updateDatabaseStartTime = System.currentTimeMillis();
-        updateDatabase(indexData, isFullIndex);
+        final boolean hasUpdates = updateDatabase(indexData, isFullIndex);
         IndexDatabaseHelper.setIndexed(mContext, providers);
         if (DEBUG) {
             final long updateDatabaseTime = System.currentTimeMillis() - updateDatabaseStartTime;
             Log.d(TAG, "performIndexing updateDatabase took time: " + updateDatabaseTime);
         }
+        return isFullIndex || hasUpdates;
     }
 
     @VisibleForTesting
@@ -150,27 +167,32 @@ public class DatabaseIndexingManager {
      * @param isFullIndex true the database needs to be rebuilt.
      */
     @VisibleForTesting
-    void updateDatabase(PreIndexData preIndexData, boolean isFullIndex) {
+    boolean updateDatabase(PreIndexData preIndexData, boolean isFullIndex) {
         final Map<String, Set<String>> nonIndexableKeys = preIndexData.getNonIndexableKeys();
 
         final SQLiteDatabase database = getWritableDatabase();
         if (database == null) {
             Log.w(TAG, "Cannot indexDatabase Index as I cannot get a writable database");
-            return;
+            return false;
         }
 
+        boolean hasUpdates = false;
         try {
             database.beginTransaction();
 
-            // Convert all Pre-index data to Index data and and insert to db.
+            // Convert all Pre-index data to Index data and insert to db.
             List<IndexData> indexData = getIndexData(preIndexData);
 
             // Load SiteMap before writing index data into DB for updating payload
-            insertSiteMapData(database, getSiteMapPairs(indexData, preIndexData.getSiteMapPairs()));
-            // Flag to re-init site map data in SiteMapManager.
-            FeatureFactory.get(mContext).searchFeatureProvider()
-                    .getSiteMapManager()
-                    .setInitialized(false);
+            final List<SiteMapPair> siteMapPairs =
+                    getSiteMapPairs(indexData, preIndexData.getSiteMapPairs());
+            insertSiteMapData(database, siteMapPairs);
+            if (isFullIndex || !siteMapPairs.isEmpty()) {
+                // Flag to re-init site map data in SiteMapManager.
+                FeatureFactory.get(mContext).searchFeatureProvider()
+                        .getSiteMapManager()
+                        .setInitialized(false);
+            }
 
             // Update payload based on the site map to find the top menu entry
             if (HighlightableMenu.isFeatureEnabled(mContext)) {
@@ -182,13 +204,16 @@ public class DatabaseIndexingManager {
             // Only check for non-indexable key updates after initial index.
             // Enabled state with non-indexable keys is checked when items are first inserted.
             if (!isFullIndex) {
-                updateDataInDatabase(database, nonIndexableKeys);
+                hasUpdates = updateDataInDatabase(database, nonIndexableKeys);
+            } else {
+                hasUpdates = !indexData.isEmpty();
             }
 
             database.setTransactionSuccessful();
         } finally {
             database.endTransaction();
         }
+        return hasUpdates;
     }
 
     private List<IndexData> getIndexData(PreIndexData data) {
@@ -269,8 +294,9 @@ public class DatabaseIndexingManager {
      * @param nonIndexableKeys A map between authority and the set of non-indexable keys for it.
      */
     @VisibleForTesting
-    void updateDataInDatabase(SQLiteDatabase database,
+    boolean updateDataInDatabase(SQLiteDatabase database,
             Map<String, Set<String>> nonIndexableKeys) {
+        boolean hasUpdates = false;
         final String whereEnabled = ENABLED + " = 1";
         final String whereDisabled = ENABLED + " = 0";
 
@@ -292,7 +318,10 @@ public class DatabaseIndexingManager {
             // The indexed item is set to Enabled but is now non-indexable
             if (authorityKeys != null && authorityKeys.contains(key)) {
                 final String whereClause = getKeyWhereClause(key);
-                database.update(TABLE_PREFS_INDEX, enabledToDisabledValue, whereClause, null);
+                if (database.update(TABLE_PREFS_INDEX, enabledToDisabledValue, whereClause, null)
+                        > 0) {
+                    hasUpdates = true;
+                }
             }
         }
         enabledResults.close();
@@ -316,10 +345,14 @@ public class DatabaseIndexingManager {
             // from an unrecognized authority and therefore should not be surfaced as results.
             if (authorityKeys != null && !authorityKeys.contains(key)) {
                 final String whereClause = getKeyWhereClause(key);
-                database.update(TABLE_PREFS_INDEX, disabledToEnabledValue, whereClause, null);
+                if (database.update(TABLE_PREFS_INDEX, disabledToEnabledValue, whereClause, null)
+                        > 0) {
+                    hasUpdates = true;
+                }
             }
         }
         disabledResults.close();
+        return hasUpdates;
     }
 
     private String getKeyWhereClause(String key) {
@@ -348,7 +381,7 @@ public class DatabaseIndexingManager {
         return getIndexDataConverter();
     }
 
-    public class IndexingTask extends AsyncTask<Void, Void, Void> {
+    public class IndexingTask extends AsyncTask<Void, Void, Boolean> {
 
         @VisibleForTesting
         IndexingCallback mCallback;
@@ -365,20 +398,26 @@ public class DatabaseIndexingManager {
         }
 
         @Override
-        protected Void doInBackground(Void... voids) {
-            performIndexing();
-            return null;
+        protected Boolean doInBackground(Void... voids) {
+            return performIndexing(() -> publishProgress());
         }
 
         @Override
-        protected void onPostExecute(Void aVoid) {
+        protected void onProgressUpdate(Void... values) {
+            if (mCallback != null) {
+                mCallback.onIndexingFinished();
+            }
+        }
+
+        @Override
+        protected void onPostExecute(Boolean shouldNotifyCallback) {
             int indexingTime = (int) (System.currentTimeMillis() - mIndexStartTime);
             FeatureFactory.get(mContext).metricsFeatureProvider(mContext).logEvent(
                     SettingsIntelligenceLogProto.SettingsIntelligenceEvent.INDEX_SEARCH,
                     indexingTime);
 
             mIsIndexingComplete.set(true);
-            if (mCallback != null) {
+            if (Boolean.TRUE.equals(shouldNotifyCallback) && mCallback != null) {
                 mCallback.onIndexingFinished();
             }
         }
